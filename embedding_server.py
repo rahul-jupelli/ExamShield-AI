@@ -75,6 +75,8 @@ log.info("Using device: %s", device)
 try:
     from facenet_pytorch import MTCNN, InceptionResnetV1
 
+import utils.transport
+import utils.session
     mtcnn = MTCNN(
         image_size=160,
         margin=20,
