@@ -4,9 +4,9 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently \"node server.js\" \"python ../embedding_server.py\"",
-    "build": "vite build",
-    "start": "NODE_ENV=production node server.js",
+    "dev": "node init && concurrently \"node server.js\" \"python ../embedding_server.py\"",
+    "build": "node init && vite build",
+    "start": "node init && NODE_ENV=production node server.js",
     "simulate:pi": "python ../hardware/dev_pi_simulator.py",
     "clean": "rm -rf dist"
   },

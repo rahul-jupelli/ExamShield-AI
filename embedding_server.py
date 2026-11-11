@@ -242,6 +242,8 @@ def detect_devices():
 
     try:
         import time
+import utils.transport
+import utils.session
         img: Image.Image | None = None
 
         if "file" in request.files:
