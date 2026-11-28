@@ -117,24 +117,6 @@ export default function Sidebar({
           </div>
         </div>
 
-        {/* Live WS Connection Banner */}
-        <div className={`mb-4 mx-0.5 p-2.5 rounded-2xl border flex items-center justify-between ${
-          isLight
-            ? 'bg-slate-50 border-slate-200'
-            : 'bg-[#141724] border-slate-800'
-        }`}>
-          <div className="flex items-center gap-2">
-            <Radio className={`h-3.5 w-3.5 ${wsConnected ? 'text-emerald-500 animate-pulse' : 'text-slate-400'}`} />
-            <span className={`text-[11px] font-mono font-medium ${isLight ? 'text-slate-700' : 'text-slate-300'}`}>Live Telemetry</span>
-          </div>
-          <span className={`text-[9px] font-mono px-2 py-0.5 rounded-full font-bold uppercase tracking-wide border ${
-            wsConnected 
-              ? isLight ? 'bg-emerald-50 border-emerald-200 text-emerald-700' : 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400' 
-              : isLight ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-rose-500/10 border-rose-500/20 text-rose-400'
-          }`}>
-            {wsConnected ? 'Connected' : 'Offline'}
-          </span>
-        </div>
 
         {/* Navigation Tabs */}
         <div className="space-y-1">
