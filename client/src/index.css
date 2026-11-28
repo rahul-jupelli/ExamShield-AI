@@ -6,6 +6,17 @@
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
 }
 
+.sidebar-scroll-area {
+  scrollbar-width: none !important;
+  -ms-overflow-style: none;
+}
+
+.sidebar-scroll-area::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
 /* Print Overwrite Rules */
 @media print {
   /* Hide unnecessary layout components when printing incident report sheets */

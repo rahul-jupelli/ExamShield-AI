@@ -70,7 +70,7 @@ export default function Sidebar({
         ? 'bg-white border-slate-200 text-slate-800' 
         : 'bg-[#0a0e19] border-slate-800/80 text-slate-300'
     }`}>
-      <div className="flex-1 overflow-y-auto min-h-0 pr-0.5 space-y-4">
+      <div className="sidebar-scroll-area flex-1 overflow-y-auto overflow-x-hidden min-h-0 pr-0.5 space-y-4">
         {/* Brand Header */}
         <div className="flex items-center justify-between mb-4 px-1">
           <div className="flex items-center gap-2.5">

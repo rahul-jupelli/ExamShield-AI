@@ -1,0 +1,72 @@
+/* Override these variables to match the rest of your app. */
+.rover {
+  --rv-surface: #ffffff;
+  --rv-panel: #eef1f5;
+  --rv-line: #c9d1db;
+  --rv-text: #1c232c;
+  --rv-muted: #5d6b7a;
+  --rv-accent: #2f6fb3;
+  --rv-danger: #b42d2d;
+
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  max-width: 360px;
+  padding: 20px;
+  border: 1px solid var(--rv-line);
+  border-radius: 12px;
+  background: var(--rv-surface);
+  color: var(--rv-text);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+@media (prefers-color-scheme: dark) {
+  .rover {
+    --rv-surface: #1b2129;
+    --rv-panel: #262e38;
+    --rv-line: #3a4554;
+    --rv-text: #e6ebf1;
+    --rv-muted: #98a5b4;
+    --rv-accent: #4c92dc;
+    --rv-danger: #c94444;
+  }
+}
+
+.rover__head { display: flex; width: 100%; justify-content: space-between; align-items: center; gap: 12px; }
+.rover__head h2 { margin: 0; font-size: 1.15rem; }
+.rover__toggle { display: flex; align-items: center; gap: 6px; font-size: 0.9rem; }
+
+.rover__dist { display: flex; gap: 12px; }
+.rover__box {
+  min-width: 110px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: var(--rv-panel);
+  text-align: center;
+  font-size: 0.85rem;
+  color: var(--rv-muted);
+}
+.rover__box b { display: block; margin-top: 2px; font-size: 1.5rem; color: var(--rv-text); }
+.rover__box.is-blocked { background: var(--rv-danger); color: #fff; }
+.rover__box.is-blocked b { color: #fff; }
+
+.rover__pad {
+  position: relative;
+  border-radius: 50%;
+  background: var(--rv-panel);
+  outline: 2px solid var(--rv-line);
+  touch-action: none;
+  cursor: grab;
+}
+.rover__pad.is-disabled { opacity: 0.45; cursor: not-allowed; }
+.rover__knob { position: absolute; border-radius: 50%; background: var(--rv-accent); pointer-events: none; }
+
+.rover__speed { display: flex; flex-direction: column; align-items: center; gap: 4px; font-size: 0.9rem; }
+.rover__speed input { width: 240px; }
+
+.rover__status { margin: 0; font-size: 0.9rem; text-align: center; color: var(--rv-muted); }
+.rover__status.is-ok { color: var(--rv-text); }
+.rover__status.is-lost { color: var(--rv-danger); }
+.rover__hint { margin: 0; font-size: 0.8rem; color: var(--rv-muted); }

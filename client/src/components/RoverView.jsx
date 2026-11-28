@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { 
   Tv, 
   Battery, 
@@ -10,7 +10,7 @@ import {
   Thermometer, 
   Cpu, 
   HardDrive, 
-  RotateCw, 
+  RotateCw,
   Clock, 
   CheckCircle,
   AlertTriangle,
@@ -22,29 +22,67 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
-  Camera,
-  Layers,
-  Sparkles,
-  AlertOctagon
+  Hand,
+  Anchor,
+  VideoOff,
+  Loader2
 } from 'lucide-react';
 import GlassCard from './GlassCard';
 
-const DETECT_SERVER_URL = import.meta.env.VITE_EMBED_SERVER_URL
-  ? import.meta.env.VITE_EMBED_SERVER_URL.replace('/embed', '/detect-devices')
-  : 'http://localhost:5005/detect-devices';
+// Pi camera stream, e.g. http://<pi-ip>:5000/stream  (set in the frontend's .env)
+const DEFAULT_STREAM_URL = import.meta.env.VITE_ROVER_STREAM_URL || '';
+const RETRY_DELAY_MS = 3000;
 
-export default function RoverView({ rover = {}, role, onSendCommand, theme = 'dark' }) {
+// Model predictions from the Pi (/detections on the same address as the stream)
+const DETECTION_POLL_MS = 200;
+const DETECTION_STALE_MS = 2000;
+const DEVICE_COLORS = { phone: '#ef4444', earbuds: '#f59e0b', smartwatch: '#a855f7' };
+
+// Pi JSON -> boxes for the canvas overlay
+function toOverlayBoxes(data) {
+  const faces = (data.faces || []).map((f) => ({
+    box: f.box,
+    label: `Face ${Math.round(f.score * 100)}%`,
+    color: '#10b981',
+  }));
+  const devices = (data.devices || []).map((d) => ({
+    box: d.box,
+    label: `${d.label} ${Math.round(d.score * 100)}%`,
+    color: DEVICE_COLORS[d.label] || '#ef4444',
+  }));
+  return [...faces, ...devices];
+}
+
+// Banner colour for each verification state sent by the Pi
+const VERIFY_STYLES = {
+  verified: 'bg-emerald-600/90 border-emerald-300/60 text-white',
+  already_verified: 'bg-emerald-600/90 border-emerald-300/60 text-white',
+  checking: 'bg-amber-400/90 border-amber-200/60 text-slate-950',
+  matching: 'bg-amber-400/90 border-amber-200/60 text-slate-950',
+  no_face: 'bg-amber-400/90 border-amber-200/60 text-slate-950',
+  multiple_faces: 'bg-amber-400/90 border-amber-200/60 text-slate-950',
+  face_error: 'bg-amber-400/90 border-amber-200/60 text-slate-950',
+  idle: 'bg-black/75 border-white/15 text-white',
+  unavailable: 'bg-black/75 border-white/15 text-slate-300',
+};
+const VERIFY_ERROR_STYLE = 'bg-rose-600/90 border-rose-300/60 text-white';
+
+export default function RoverView({
+  rover = {},
+  role,
+  onSendCommand,
+  theme = 'dark',
+  streamUrl = DEFAULT_STREAM_URL,
+}) {
   const [showBboxes, setShowBboxes] = useState(true);
   const [videoFilter, setVideoFilter] = useState('normal');
-  const [feedMode, setFeedMode] = useState('simulated'); // 'simulated' | 'webcam'
-  const [realDetections, setRealDetections] = useState([]);
-  const [inferenceLatency, setInferenceLatency] = useState(null);
-  const [isInferring, setIsInferring] = useState(false);
-  const [cameraError, setCameraError] = useState(null);
-
   const canvasRef = useRef(null);
-  const hiddenVideoRef = useRef(null);
-  const streamRef = useRef(null);
+  const imgRef = useRef(null);
+
+  // Live camera feed state
+  const [streamStatus, setStreamStatus] = useState(streamUrl ? 'connecting' : 'unconfigured'); // connecting | live | offline | unconfigured
+  const [retryKey, setRetryKey] = useState(0);
+  const [resolution, setResolution] = useState(null);
 
   // Quick action restriction check: only Operator, Exam Controller, or Admin can drive the chassis
   const canControl = ['Admin', 'Exam Controller', 'Operator'].includes(role);
@@ -56,94 +94,128 @@ export default function RoverView({ rover = {}, role, onSendCommand, theme = 'da
     roverRef.current = rover;
   }, [rover]);
 
-  // Handle Laptop Webcam Start/Stop
-  useEffect(() => {
-    if (feedMode === 'webcam') {
-      setCameraError(null);
-      navigator.mediaDevices?.getUserMedia({
-        video: { width: { ideal: 640 }, height: { ideal: 360 }, facingMode: 'user' }
-      }).then(stream => {
-        streamRef.current = stream;
-        if (hiddenVideoRef.current) {
-          hiddenVideoRef.current.srcObject = stream;
-          hiddenVideoRef.current.play();
-        }
-      }).catch(err => {
-        console.error('[RoverView] Webcam error:', err);
-        setCameraError('Webcam access unavailable. Showing simulated hardware feed.');
-        setFeedMode('simulated');
-      });
-    } else {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach(t => t.stop());
-        streamRef.current = null;
-      }
-      setRealDetections([]);
-      setInferenceLatency(null);
+  // Live model predictions
+  const [detections, setDetections] = useState([]);
+  const [aiStatus, setAiStatus] = useState('connecting'); // connecting | live | offline
+  const [detectionCounts, setDetectionCounts] = useState({ faces: 0, devices: 0 });
+  const [verification, setVerification] = useState(null);
+  const qrRef = useRef(null);
+
+  const apiBase = useMemo(() => {
+    try {
+      return streamUrl ? new URL(streamUrl).origin : '';
+    } catch {
+      return '';
     }
+  }, [streamUrl]);
 
-    return () => {
-      if (streamRef.current) {
-        streamRef.current.getTracks().forEach(t => t.stop());
-        streamRef.current = null;
-      }
-    };
-  }, [feedMode]);
-
-  // Periodic Real AI Inference Loop (new_device_latest.pt via Microserver)
   useEffect(() => {
-    if (feedMode !== 'webcam') return;
+    if (!apiBase) return;
+    let cancelled = false;
+    let timer;
+    let lastTimestamp = 0;
+    let lastChange = Date.now();
 
-    let active = true;
-    const captureCanvas = document.createElement('canvas');
-    captureCanvas.width = 640;
-    captureCanvas.height = 360;
-    const captureCtx = captureCanvas.getContext('2d');
-
-    const runInference = async () => {
-      if (!active) return;
-      const video = hiddenVideoRef.current;
-      if (!video || video.readyState !== video.HAVE_ENOUGH_DATA) {
-        setTimeout(runInference, 300);
-        return;
-      }
-
+    const poll = async () => {
+      const controller = new AbortController();
+      const abortTimer = setTimeout(() => controller.abort(), 1500);
       try {
-        captureCtx.drawImage(video, 0, 0, 640, 360);
-        const imageB64 = captureCanvas.toDataURL('image/jpeg', 0.85);
+        const res = await fetch(`${apiBase}/detections`, { signal: controller.signal, cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (cancelled) return;
 
-        setIsInferring(true);
-        const res = await fetch(DETECT_SERVER_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ image_b64: imageB64 })
-        });
-
-        if (res.ok) {
-          const data = await res.json();
-          if (active && Array.isArray(data.detections)) {
-            setRealDetections(data.detections);
-            setInferenceLatency(data.inference_time_ms);
-          }
+        if (data.timestamp !== lastTimestamp) {
+          lastTimestamp = data.timestamp;
+          lastChange = Date.now();
         }
-      } catch (err) {
-        // Silently continue polling
+        // Results stopped updating: the models stalled, so don't show old boxes
+        if (!data.timestamp || Date.now() - lastChange > DETECTION_STALE_MS) {
+          setDetections([]);
+          setDetectionCounts({ faces: 0, devices: 0 });
+          setVerification(null);
+          qrRef.current = null;
+          setAiStatus(data.timestamp ? 'offline' : 'connecting');
+        } else {
+          setDetections(toOverlayBoxes(data));
+          setDetectionCounts({ faces: (data.faces || []).length, devices: (data.devices || []).length });
+          setVerification(data.verification || null);
+          qrRef.current = data.qr || null;
+          setAiStatus('live');
+        }
+      } catch {
+        if (!cancelled) {
+          setDetections([]);
+          setDetectionCounts({ faces: 0, devices: 0 });
+          setVerification(null);
+          qrRef.current = null;
+          setAiStatus('offline');
+        }
       } finally {
-        if (active) {
-          setIsInferring(false);
-          setTimeout(runInference, 350);
-        }
+        clearTimeout(abortTimer);
+        if (!cancelled) timer = setTimeout(poll, DETECTION_POLL_MS);
       }
     };
 
-    const timer = setTimeout(runInference, 400);
+    poll();
     return () => {
-      active = false;
+      cancelled = true;
       clearTimeout(timer);
     };
-  }, [feedMode]);
+  }, [apiBase]);
 
-  // Live Canvas Rendering Loop
+  const detectionsRef = useRef(detections);
+  useEffect(() => {
+    detectionsRef.current = detections;
+  }, [detections]);
+
+  // Reset when the stream URL changes
+  useEffect(() => {
+    setStreamStatus(streamUrl ? 'connecting' : 'unconfigured');
+    setResolution(null);
+    setRetryKey(0);
+  }, [streamUrl]);
+
+  // MJPEG streams don't fire onLoad reliably in every browser,
+  // so watch for the first decoded frame instead
+  useEffect(() => {
+    if (streamStatus !== 'connecting') return;
+    const timer = setInterval(() => {
+      const img = imgRef.current;
+      if (img && img.naturalWidth > 0) {
+        setResolution({ w: img.naturalWidth, h: img.naturalHeight });
+        setStreamStatus('live');
+      }
+    }, 250);
+    return () => clearInterval(timer);
+  }, [streamStatus, retryKey]);
+
+  // Reconnect automatically when the stream drops
+  useEffect(() => {
+    if (streamStatus !== 'offline') return;
+    const timer = setTimeout(() => {
+      setStreamStatus('connecting');
+      setRetryKey((k) => k + 1);
+    }, RETRY_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [streamStatus]);
+
+  // A new query string forces the browser to open a fresh connection on retry
+  const streamSrc = streamUrl
+    ? retryKey === 0
+      ? streamUrl
+      : `${streamUrl}${streamUrl.includes('?') ? '&' : '?'}retry=${retryKey}`
+    : undefined;
+
+  // CSS filters applied to the real video
+  const imageFilter =
+    videoFilter === 'infrared'
+      ? 'grayscale(1) sepia(1) hue-rotate(-50deg) saturate(4) contrast(1.2)'
+      : videoFilter === 'wireframe'
+      ? 'grayscale(1) contrast(1.3) brightness(0.8)'
+      : 'none';
+
+  // Transparent overlay on top of the video: filter effects + detection boxes
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -157,83 +229,57 @@ export default function RoverView({ rover = {}, role, onSendCommand, theme = 'da
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       angle += 0.02;
 
-      if (feedMode === 'webcam') {
-        // Real Laptop Webcam Feed
-        const video = hiddenVideoRef.current;
-        if (video && video.readyState >= 2) {
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        } else {
-          ctx.fillStyle = '#090d16';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.fillStyle = '#64748b';
-          ctx.font = '12px monospace';
-          ctx.fillText('Initializing webcam stream…', 220, 180);
+      if (videoFilter === 'infrared') {
+        ctx.strokeStyle = 'rgba(239, 68, 68, 0.25)';
+        ctx.lineWidth = 1;
+        for (let i = 0; i < canvas.height; i += 20) {
+          ctx.beginPath();
+          ctx.moveTo(0, i + Math.sin(angle + i) * 3);
+          ctx.lineTo(canvas.width, i + Math.sin(angle + i) * 3);
+          ctx.stroke();
+        }
+      } else if (videoFilter === 'wireframe') {
+        ctx.strokeStyle = 'rgba(14, 165, 233, 0.35)';
+        ctx.lineWidth = 1;
+        for (let i = 0; i < canvas.width; i += 30) {
+          ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, canvas.height); ctx.stroke();
+        }
+        for (let j = 0; j < canvas.height; j += 30) {
+          ctx.beginPath(); ctx.moveTo(0, j); ctx.lineTo(canvas.width, j); ctx.stroke();
+        }
+      }
+
+      // Model detection boxes from the Pi
+      if (showBboxes) {
+        ctx.font = 'bold 11px monospace';
+        ctx.lineWidth = 2.5;
+        for (const d of detectionsRef.current || []) {
+          if (!d?.box) continue;
+          const [x, y, w, h] = d.box;
+          const color = d.color || '#10b981';
+          ctx.strokeStyle = color;
+          ctx.fillStyle = color;
+          ctx.strokeRect(x * canvas.width, y * canvas.height, w * canvas.width, h * canvas.height);
+          if (d.label) {
+            ctx.fillText(d.label, x * canvas.width, Math.max(12, y * canvas.height - 5));
+          }
         }
 
-        // Draw REAL AI Bounding Boxes from YOLO (new_device_latest.pt)
-        if (showBboxes && realDetections.length > 0) {
-          realDetections.forEach(det => {
-            const [x1, y1, x2, y2] = det.box;
-            const width = x2 - x1;
-            const height = y2 - y1;
-
-            // Red for phone/smartwatch/earbuds
-            ctx.strokeStyle = '#ef4444';
-            ctx.lineWidth = 2.5;
-            ctx.strokeRect(x1, y1, width, height);
-
-            ctx.fillStyle = 'rgba(239, 68, 68, 0.2)';
-            ctx.fillRect(x1, y1, width, height);
-
-            ctx.fillStyle = '#ef4444';
-            ctx.font = 'bold 11px monospace';
-            const label = `ALERT: ${det.class.toUpperCase()} [${Math.round(det.confidence * 100)}%]`;
-            ctx.fillText(label, x1, Math.max(14, y1 - 6));
+        // QR code outline
+        const qr = qrRef.current;
+        if (qr?.points?.length >= 3) {
+          ctx.strokeStyle = qr.decoded ? '#3b82f6' : 'rgba(59, 130, 246, 0.5)';
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          qr.points.forEach(([px, py], i) => {
+            const cx = px * canvas.width;
+            const cy = py * canvas.height;
+            if (i === 0) ctx.moveTo(cx, cy);
+            else ctx.lineTo(cx, cy);
           });
+          ctx.closePath();
+          ctx.stroke();
         }
-      } else {
-        // Simulated Hardware Rover Stream (No Fake Detections)
-        if (videoFilter === 'infrared') {
-          ctx.fillStyle = 'rgba(153, 27, 27, 0.4)';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.strokeStyle = 'rgba(239, 68, 68, 0.3)';
-          ctx.lineWidth = 1;
-          for (let i = 0; i < canvas.height; i += 20) {
-            ctx.beginPath();
-            ctx.moveTo(0, i + Math.sin(angle + i) * 3);
-            ctx.lineTo(canvas.width, i + Math.sin(angle + i) * 3);
-            ctx.stroke();
-          }
-        } else if (videoFilter === 'wireframe') {
-          ctx.fillStyle = '#030712';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.strokeStyle = 'rgba(14, 165, 233, 0.2)';
-          ctx.lineWidth = 1;
-          for (let i = 0; i < canvas.width; i += 30) {
-            ctx.beginPath(); ctx.moveTo(i, 0); ctx.lineTo(i, canvas.height); ctx.stroke();
-          }
-          for (let j = 0; j < canvas.height; j += 30) {
-            ctx.beginPath(); ctx.moveTo(0, j); ctx.lineTo(canvas.width, j); ctx.stroke();
-          }
-        } else {
-          ctx.fillStyle = '#090d16';
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-        }
-
-        // Draw stylized desk rows inside simulated hallway/room
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.12)';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(40, 80, 140, 60);
-        ctx.strokeRect(220, 80, 140, 60);
-        ctx.strokeRect(400, 80, 140, 60);
-        ctx.strokeRect(40, 180, 140, 60);
-        ctx.strokeRect(220, 180, 140, 60);
-        ctx.strokeRect(400, 180, 140, 60);
-
-        // Center simulated rover marker
-        ctx.fillStyle = '#38bdf8';
-        ctx.font = '10px monospace';
-        ctx.fillText('• AISLE PATROL LH-302 (SIMULATED HARDWARE)', 50, 40);
       }
 
       animFrame = requestAnimationFrame(render);
@@ -241,7 +287,7 @@ export default function RoverView({ rover = {}, role, onSendCommand, theme = 'da
 
     render();
     return () => cancelAnimationFrame(animFrame);
-  }, [showBboxes, videoFilter, feedMode, realDetections]);
+  }, [showBboxes, videoFilter]);
 
   return (
     <div className="space-y-7 sm:space-y-8 pb-8">
@@ -258,8 +304,8 @@ export default function RoverView({ rover = {}, role, onSendCommand, theme = 'da
           </p>
         </div>
 
-        {/* Quick Mode Status pill & Mode Toggle Button */}
-        <div className="flex flex-wrap items-center gap-3">
+        {/* Quick Mode Status pill */}
+        <div className="flex items-center gap-3">
           <div className={`px-3.5 py-1.5 rounded-xl border text-xs font-mono font-bold flex items-center gap-2 shadow-sm ${
             rover.manualMode 
               ? 'bg-amber-500/10 border-amber-500/40 text-amber-600 dark:text-amber-400' 
@@ -268,20 +314,6 @@ export default function RoverView({ rover = {}, role, onSendCommand, theme = 'da
             <span className="h-2 w-2 rounded-full bg-current animate-ping" />
             <span>MODE: {rover.manualMode ? 'MANUAL PILOT' : 'AUTONOMOUS PATROL'}</span>
           </div>
-
-          {canControl && (
-            <button
-              onClick={() => onSendCommand(rover.manualMode ? 'manual_toggle_off' : 'manual_toggle_on')}
-              className={`px-3.5 py-1.5 rounded-xl border text-xs font-mono font-bold transition-all cursor-pointer shadow-sm ${
-                rover.manualMode
-                  ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-600 dark:text-cyan-400 hover:bg-cyan-500/20'
-                  : 'bg-amber-500/10 border-amber-500/30 text-amber-600 dark:text-amber-400 hover:bg-amber-500/20'
-              }`}
-              title={rover.manualMode ? 'Switch to Autonomous Patrol' : 'Take Manual Pilot Control'}
-            >
-              {rover.manualMode ? 'Switch to Auto' : 'Take Manual Control'}
-            </button>
-          )}
         </div>
       </div>
 
@@ -291,129 +323,165 @@ export default function RoverView({ rover = {}, role, onSendCommand, theme = 'da
         {/* LEFT COLUMN: Live Camera Feed Viewport (8 cols) */}
         <div className="lg:col-span-8 space-y-6">
           
-          {/* Hidden video element for live laptop webcam feed */}
-          <video ref={hiddenVideoRef} className="hidden" playsInline muted />
-
           <GlassCard theme={theme} className="p-5 overflow-hidden">
             {/* Viewport Top Bar */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
               <div className="flex items-center gap-2">
                 <Video className="h-4.5 w-4.5 text-blue-500" />
                 <span className={`text-xs font-mono font-bold uppercase tracking-wider ${isLight ? 'text-slate-900' : 'text-slate-200'}`}>
-                  {feedMode === 'webcam' ? 'LAPTOP CAMERA (REAL YOLOv8 INFERENCE)' : 'OPTICAL FLIGHT CAMERA STREAM (CAM_ROV_01)'}
+                  OPTICAL FLIGHT CAMERA STREAM (CAM_ROV_01)
                 </span>
               </div>
 
-              {/* Source Switch & Filter Buttons */}
-              <div className="flex items-center gap-2 flex-wrap">
-                {/* Mode Selector */}
-                <div className="flex p-0.5 rounded-xl border border-slate-700 bg-slate-900 text-xs font-mono">
-                  <button
-                    onClick={() => setFeedMode('simulated')}
-                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer ${
-                      feedMode === 'simulated'
-                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    Simulated Pi Feed
-                  </button>
-                  <button
-                    onClick={() => setFeedMode('webcam')}
-                    className={`px-2.5 py-1 rounded-lg text-[10px] font-bold transition-all cursor-pointer flex items-center gap-1 ${
-                      feedMode === 'webcam'
-                        ? 'bg-blue-600 text-white shadow-sm'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    <Camera className="h-3 w-3" />
-                    <span>Laptop AI Camera</span>
-                  </button>
-                </div>
-
-                {/* Viewport Filter Buttons (for simulated mode) */}
-                {feedMode === 'simulated' && (
-                  <div className={`flex p-0.5 rounded-xl border text-xs shadow-inner ${
-                    isLight ? 'bg-slate-100 border-slate-300' : 'bg-slate-900 border-blue-900/30'
-                  }`}>
-                    <button
-                      onClick={() => setVideoFilter('normal')}
-                      className={`px-2 py-1 rounded-lg font-mono text-[10px] font-bold transition-all cursor-pointer ${
-                        videoFilter === 'normal' 
-                          ? 'bg-blue-600 text-white shadow-sm' 
-                          : isLight ? 'text-slate-600 hover:text-slate-900' : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      NORMAL
-                    </button>
-                    <button
-                      onClick={() => setVideoFilter('infrared')}
-                      className={`px-2 py-1 rounded-lg font-mono text-[10px] font-bold transition-all cursor-pointer ${
-                        videoFilter === 'infrared' 
-                          ? 'bg-rose-600 text-white shadow-sm' 
-                          : isLight ? 'text-slate-600 hover:text-slate-900' : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      THERMAL
-                    </button>
-                    <button
-                      onClick={() => setVideoFilter('wireframe')}
-                      className={`px-2 py-1 rounded-lg font-mono text-[10px] font-bold transition-all cursor-pointer ${
-                        videoFilter === 'wireframe' 
-                          ? 'bg-cyan-600 text-white shadow-sm' 
-                          : isLight ? 'text-slate-600 hover:text-slate-900' : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      GRID
-                    </button>
-                  </div>
-                )}
+              {/* Viewport Filter Buttons */}
+              <div className={`flex p-1 rounded-xl border text-xs shadow-inner ${
+                isLight ? 'bg-slate-100 border-slate-300' : 'bg-slate-900 border-blue-900/30'
+              }`}>
+                <button
+                  onClick={() => setVideoFilter('normal')}
+                  className={`px-2.5 py-1 rounded-lg font-mono text-[11px] font-bold transition-all cursor-pointer ${
+                    videoFilter === 'normal' 
+                      ? 'bg-blue-600 text-white shadow-sm' 
+                      : isLight ? 'text-slate-600 hover:text-slate-900' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  NORMAL
+                </button>
+                <button
+                  onClick={() => setVideoFilter('infrared')}
+                  className={`px-2.5 py-1 rounded-lg font-mono text-[11px] font-bold transition-all cursor-pointer ${
+                    videoFilter === 'infrared' 
+                      ? 'bg-rose-600 text-white shadow-sm' 
+                      : isLight ? 'text-slate-600 hover:text-slate-900' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  THERMAL
+                </button>
+                <button
+                  onClick={() => setVideoFilter('wireframe')}
+                  className={`px-2.5 py-1 rounded-lg font-mono text-[11px] font-bold transition-all cursor-pointer ${
+                    videoFilter === 'wireframe' 
+                      ? 'bg-cyan-600 text-white shadow-sm' 
+                      : isLight ? 'text-slate-600 hover:text-slate-900' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  GRID
+                </button>
               </div>
             </div>
 
-            {/* Video Viewport Container */}
-            <div className="relative aspect-video w-full rounded-2xl overflow-hidden border border-slate-800 bg-[#090d16] shadow-2xl">
+            {/* Video Viewport Container (4:3 to match the 640x480 webcam) */}
+            <div className="relative aspect-[4/3] w-full rounded-2xl overflow-hidden border border-slate-800 bg-[#090d16] shadow-2xl">
+
+              {/* Live MJPEG feed from the Pi */}
+              {streamSrc && (
+                <img
+                  key={retryKey}
+                  ref={imgRef}
+                  src={streamSrc}
+                  alt="Live rover camera feed"
+                  onLoad={(e) => {
+                    setResolution({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight });
+                    setStreamStatus('live');
+                  }}
+                  onError={() => {
+                    setStreamStatus('offline');
+                    setResolution(null);
+                  }}
+                  className={`absolute inset-0 w-full h-full object-contain transition-opacity duration-300 ${
+                    streamStatus === 'live' ? 'opacity-100' : 'opacity-0'
+                  }`}
+                  style={{ filter: imageFilter }}
+                />
+              )}
+
+              {/* Overlay for filter effects and detection boxes */}
               <canvas 
                 ref={canvasRef} 
                 width={640} 
-                height={360} 
-                className="w-full h-full object-cover block"
+                height={480} 
+                className="absolute inset-0 w-full h-full block pointer-events-none"
               />
 
-              {/* Viewport Floating HUD Overlays */}
-              <div className="absolute top-3 left-3 flex items-center gap-2 px-2.5 py-1 rounded-lg bg-black/80 backdrop-blur-md border border-white/15 text-white text-[10px] font-mono shadow-md">
-                <span className={`h-2 w-2 rounded-full ${feedMode === 'webcam' ? 'bg-emerald-400 animate-ping' : 'bg-amber-400'}`} />
-                <span>{feedMode === 'webcam' ? 'REAL AI INFERENCE (YOLOv8)' : 'SIMULATED HARDWARE (PI DEV)'}</span>
-                <span className="opacity-40">|</span>
-                <span>{feedMode === 'webcam' ? (isInferring ? 'INSPECTING…' : 'ACTIVE') : 'CORRIDOR MOCK'}</span>
-              </div>
+              {/* No-signal / connecting states */}
+              {streamStatus !== 'live' && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-slate-400 text-xs font-mono text-center px-6">
+                  {streamStatus === 'connecting' && (
+                    <>
+                      <Loader2 className="h-6 w-6 animate-spin text-blue-500" />
+                      <span>Connecting to CAM_ROV_01…</span>
+                    </>
+                  )}
+                  {streamStatus === 'offline' && (
+                    <>
+                      <VideoOff className="h-6 w-6 text-rose-500" />
+                      <span>No signal from the rover camera. Retrying in {RETRY_DELAY_MS / 1000}s.</span>
+                      <span className="opacity-60">Check that stream_server.py is running on the Pi.</span>
+                    </>
+                  )}
+                  {streamStatus === 'unconfigured' && (
+                    <>
+                      <VideoOff className="h-6 w-6 text-amber-500" />
+                      <span>Stream address not set.</span>
+                      <span className="opacity-60">Add VITE_ROVER_STREAM_URL to the frontend .env and restart the dev server.</span>
+                    </>
+                  )}
+                </div>
+              )}
 
-              <div className="absolute top-3 right-3 px-2.5 py-1 rounded-lg bg-black/80 backdrop-blur-md border border-white/15 text-white text-[10px] font-mono shadow-md">
-                {feedMode === 'webcam' ? (
-                  <span>LATENCY: {inferenceLatency ? `${inferenceLatency}ms` : '32ms'} • new_device_latest.pt</span>
-                ) : (
-                  <span>LATENCY: 14ms (Simulated)</span>
+              {/* Viewport Floating HUD Overlays */}
+              <div className="absolute top-3 left-3 flex items-center gap-2 px-2.5 py-1 rounded-lg bg-black/75 backdrop-blur-md border border-white/15 text-white text-[10px] font-mono shadow-md">
+                <span className={`h-2 w-2 rounded-full ${
+                  streamStatus === 'live' ? 'bg-rose-500 animate-ping' :
+                  streamStatus === 'connecting' ? 'bg-amber-400 animate-pulse' : 'bg-slate-500'
+                }`} />
+                <span>{streamStatus === 'live' ? 'LIVE FEED' : streamStatus === 'connecting' ? 'CONNECTING' : 'OFFLINE'}</span>
+                {resolution && (
+                  <>
+                    <span className="opacity-40">|</span>
+                    <span>{resolution.w}×{resolution.h}</span>
+                  </>
                 )}
               </div>
+
+              {/* Entry verification status from the Pi */}
+              {streamStatus === 'live' && verification && (
+                <div className="absolute top-12 left-1/2 -translate-x-1/2 w-[calc(100%-1.5rem)] max-w-md">
+                  <div className={`px-4 py-2.5 rounded-xl border backdrop-blur-md shadow-lg text-center ${
+                    VERIFY_STYLES[verification.state] || VERIFY_ERROR_STYLE
+                  }`}>
+                    <div className="flex items-center justify-center gap-2 text-sm font-extrabold">
+                      {(verification.state === 'verified' || verification.state === 'already_verified') && (
+                        <CheckCircle className="h-4 w-4 shrink-0" />
+                      )}
+                      {['unauthorized', 'not_found', 'lookup_error', 'no_embedding', 'save_error'].includes(verification.state) && (
+                        <AlertTriangle className="h-4 w-4 shrink-0" />
+                      )}
+                      <span>{verification.message}</span>
+                    </div>
+                    {verification.student_id && (
+                      <div className="mt-1 text-[11px] font-mono opacity-80">
+                        {verification.hall_ticket ? `Hall ticket ${verification.hall_ticket}` : `ID ${verification.student_id}`}
+                        {verification.similarity != null && ` | similarity ${verification.similarity.toFixed(2)}`}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Bottom Control Overlay inside Video */}
-              <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between px-3 py-2 rounded-xl bg-black/80 backdrop-blur-md border border-white/15 text-white text-xs font-mono shadow-md">
-                {feedMode === 'webcam' ? (
-                  realDetections.length > 0 ? (
-                    <span className="text-rose-400 font-bold flex items-center gap-1.5">
-                      <AlertOctagon className="h-3.5 w-3.5 animate-pulse" />
-                      PROHIBITED OBJECTS: {realDetections.map(d => `${d.class.toUpperCase()} (${Math.round(d.confidence * 100)}%)`).join(', ')}
-                    </span>
-                  ) : (
-                    <span className="text-emerald-400 font-bold flex items-center gap-1.5">
-                      <Sparkles className="h-3.5 w-3.5" />
-                      CLEAR: No unauthorized devices detected in frame
-                    </span>
-                  )
-                ) : (
-                  <span>SIMULATED PATROL AISLE: LH-302 ROW B (HARDWARE SIMULATOR)</span>
-                )}
-
+              <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between px-3 py-2 rounded-xl bg-black/75 backdrop-blur-md border border-white/15 text-white text-xs font-mono shadow-md">
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="truncate">PATROL AISLE: LH-302 ROW B</span>
+                  <span className="flex items-center gap-1.5 shrink-0 text-[10px]">
+                    <span className={`h-1.5 w-1.5 rounded-full ${
+                      aiStatus === 'live' ? 'bg-emerald-400' : aiStatus === 'connecting' ? 'bg-amber-400 animate-pulse' : 'bg-rose-500'
+                    }`} />
+                    {aiStatus === 'live'
+                      ? `AI: ${detectionCounts.faces} face${detectionCounts.faces === 1 ? '' : 's'}, ${detectionCounts.devices} device${detectionCounts.devices === 1 ? '' : 's'}`
+                      : aiStatus === 'connecting' ? 'AI: starting' : 'AI: offline'}
+                  </span>
+                </div>
                 <button
                   onClick={() => setShowBboxes(!showBboxes)}
                   className={`px-2.5 py-1 rounded text-[10px] font-bold transition-all cursor-pointer ${
@@ -662,7 +730,15 @@ export default function RoverView({ rover = {}, role, onSendCommand, theme = 'da
 
               <div className={`flex items-center justify-between py-2 border-b ${isLight ? 'border-slate-200' : 'border-blue-900/20'}`}>
                 <span className={isLight ? 'text-slate-700 font-bold' : 'text-slate-400'}>Camera Array</span>
-                <span className="font-extrabold font-mono text-emerald-600 dark:text-emerald-400">ONLINE</span>
+                <span className={`font-extrabold font-mono ${
+                  streamStatus === 'live'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : streamStatus === 'connecting'
+                    ? 'text-amber-600 dark:text-amber-400'
+                    : 'text-rose-600 dark:text-rose-400'
+                }`}>
+                  {streamStatus === 'live' ? 'ONLINE' : streamStatus === 'connecting' ? 'CONNECTING' : 'OFFLINE'}
+                </span>
               </div>
 
               <div className={`flex items-center justify-between py-2 border-b ${isLight ? 'border-slate-200' : 'border-blue-900/20'}`}>
